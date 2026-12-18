@@ -306,27 +306,155 @@ const formatINR = (value) =>
     currency: "INR",
   }).format(Number(value));
 
+// const getBankDetails = () => {
+//   const bank = {
+//     accountHolder: process.env.MANUAL_BANK_ACCOUNT_HOLDER?.trim(),
+
+//     bankName: process.env.MANUAL_BANK_NAME?.trim(),
+
+//     accountNumber: process.env.MANUAL_BANK_ACCOUNT_NUMBER?.trim(),
+
+//     ifsc: process.env.MANUAL_BANK_IFSC?.trim(),
+//   };
+
+//   if (Object.values(bank).some((value) => !value)) {
+//     throw createError(500, "Manual payment bank configuration is incomplete");
+//   }
+
+//   return bank;
+// };
+
+// ============================================================
+// COMMON EMAIL HELPERS
+// ============================================================
+
 const getBankDetails = () => {
   const bank = {
-    accountHolder: process.env.MANUAL_BANK_ACCOUNT_HOLDER?.trim(),
+    accountHolder:
+      process.env.MANUAL_BANK_ACCOUNT_HOLDER?.trim(),
 
-    bankName: process.env.MANUAL_BANK_NAME?.trim(),
+    bankName:
+      process.env.MANUAL_BANK_NAME?.trim(),
 
-    accountNumber: process.env.MANUAL_BANK_ACCOUNT_NUMBER?.trim(),
+    accountNumber:
+      process.env.MANUAL_BANK_ACCOUNT_NUMBER?.trim(),
 
-    ifsc: process.env.MANUAL_BANK_IFSC?.trim(),
+    ifsc:
+      process.env.MANUAL_BANK_IFSC?.trim(),
+
+    upiId:
+      process.env.MANUAL_BANK_UPI_ID?.trim(),
+
+    qrUrl:
+      process.env.MANUAL_BANK_QR_URL?.trim(),
   };
 
   if (Object.values(bank).some((value) => !value)) {
-    throw createError(500, "Manual payment bank configuration is incomplete");
+    throw createError(
+      500,
+      "Manual payment bank or UPI configuration is incomplete"
+    );
   }
 
   return bank;
 };
 
-// ============================================================
-// COMMON EMAIL HELPERS
-// ============================================================
+const getPaymentQrAttachment = async (qrUrl) => {
+  const MAX_QR_SIZE = 5 * 1024 * 1024;
+
+  try {
+    const url = new URL(qrUrl);
+
+    if (
+      url.protocol !== "https:" ||
+      url.hostname !== "ik.imagekit.io"
+    ) {
+      throw new Error("Invalid ImageKit QR URL");
+    }
+
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(10000),
+      redirect: "error",
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `ImageKit returned HTTP ${response.status}`
+      );
+    }
+
+    const contentType = response.headers
+      .get("content-type")
+      ?.split(";")[0]
+      .trim();
+
+    const allowedTypes = {
+      "image/png": "png",
+      "image/jpeg": "jpg",
+      "image/webp": "webp",
+    };
+
+    const extension = allowedTypes[contentType];
+
+    if (!extension) {
+      throw new Error("Invalid payment QR image format");
+    }
+
+    const contentLength = Number(
+      response.headers.get("content-length") || 0
+    );
+
+    if (contentLength > MAX_QR_SIZE) {
+      throw new Error("Payment QR image exceeds 5 MB");
+    }
+
+    const reader = response.body.getReader();
+
+    const chunks = [];
+    let totalSize = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+
+        if (done) break;
+
+        totalSize += value.byteLength;
+
+        if (totalSize > MAX_QR_SIZE) {
+          await reader.cancel();
+
+          throw new Error("Payment QR image exceeds 5 MB");
+        }
+
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const buffer = Buffer.concat(chunks, totalSize);
+
+    if (!buffer.length) {
+      throw new Error("Payment QR image is empty");
+    }
+
+    return {
+      filename: `Agent-Alliance-UPI-QR.${extension}`,
+      content: buffer,
+      contentType,
+    };
+  } catch (error) {
+    console.error("PAYMENT QR DOWNLOAD ERROR:", error.message);
+
+    throw createError(
+      502,
+      "Unable to load payment QR code. Please try again."
+    );
+  }
+};
+
+
 
 const sendNotification = async ({ to, subject, heading, body }) => {
   if (!to) return;
@@ -1032,14 +1160,15 @@ export const sendManualBankDetails = async (req, res) => {
 
   let claimed = false;
   let emailAccepted = false;
+  let emailSendAttempted = false;
   let claimTime = null;
 
   try {
     // ==========================================
-    // 1. VALIDATE BANK CONFIGURATION
+    // 1. VALIDATE BANK AND UPI CONFIGURATION
     // ==========================================
 
-    getBankDetails();
+    const bankDetails = getBankDetails();
 
     // ==========================================
     // 2. VALIDATE ORDER
@@ -1049,42 +1178,63 @@ export const sendManualBankDetails = async (req, res) => {
       _id: orderId,
       paymentGateway: "MANUAL",
     })
-      .select("_id status expiresAt bankDetailsSentAt bankDetailsSendingAt")
+      .select(
+        "_id status expiresAt bankDetailsSentAt bankDetailsSendingAt"
+      )
       .lean();
 
     if (!existingOrder) {
-      throw createError(404, "Manual payment order not found");
+      throw createError(
+        404,
+        "Manual payment order not found"
+      );
     }
 
-    const allowedStatuses = ["PENDING_PAYMENT", "PENDING_VERIFICATION"];
+    const allowedStatuses = [
+      "PENDING_PAYMENT",
+      "PENDING_VERIFICATION",
+    ];
 
     if (!allowedStatuses.includes(existingOrder.status)) {
       throw createError(
         409,
-        "Bank details cannot be sent for completed, rejected or expired orders",
+        "Bank details cannot be sent for completed, rejected or expired orders"
       );
     }
 
-    // An unsubmitted order must still be within its payment window.
-    // PENDING_VERIFICATION can be resent after the payment
-    // window because proof was submitted earlier.
     if (
       existingOrder.status === "PENDING_PAYMENT" &&
-      (!existingOrder.expiresAt ||
-        new Date(existingOrder.expiresAt).getTime() <= Date.now())
+      (
+        !existingOrder.expiresAt ||
+        new Date(existingOrder.expiresAt).getTime() <= Date.now()
+      )
     ) {
-      throw createError(409, "Manual payment order has expired");
+      throw createError(
+        409,
+        "Manual payment order has expired"
+      );
     }
 
     if (existingOrder.bankDetailsSendingAt) {
       throw createError(
         409,
-        "Bank details email is already being processed. Please check delivery status before retrying.",
+        "Bank details email is already being processed. Please check delivery status before retrying."
       );
     }
 
     // ==========================================
-    // 3. ATOMIC EMAIL SEND LOCK
+    // 3. DOWNLOAD UPI PAYMENT QR
+    // ==========================================
+
+    // Download before acquiring the atomic lock.
+    // If ImageKit fails, the order will not remain locked.
+
+    const qrAttachment = await getPaymentQrAttachment(
+      bankDetails.qrUrl
+    );
+
+    // ==========================================
+    // 4. ATOMIC EMAIL SEND LOCK
     // ==========================================
 
     claimTime = new Date();
@@ -1105,11 +1255,8 @@ export const sendManualBankDetails = async (req, res) => {
           },
         ],
 
-        // Prevent concurrent sends.
+        // Prevent concurrent email requests.
         bankDetailsSendingAt: null,
-
-        // Do not require bankDetailsSentAt to be null.
-        // This allows repeated emails.
       },
       {
         $set: {
@@ -1118,49 +1265,62 @@ export const sendManualBankDetails = async (req, res) => {
       },
       {
         new: true,
-      },
+      }
     );
 
     if (!order) {
       throw createError(
         409,
-        "Order is not eligible for bank details email or another email request is in progress",
+        "Order is not eligible for bank details email or another email request is in progress"
       );
     }
 
     claimed = true;
 
     // ==========================================
-    // 4. FETCH CUSTOMER AND ASSET
+    // 5. FETCH CUSTOMER AND ASSET
     // ==========================================
 
     const [user, asset] = await Promise.all([
-      User.findById(order.userId).select("name email").lean(),
+      User.findById(order.userId)
+        .select("name email")
+        .lean(),
 
-      Asset.findById(order.assetId).select("assetName").lean(),
+      Asset.findById(order.assetId)
+        .select("assetName")
+        .lean(),
     ]);
 
-    if (!user?.email) {
-      throw createError(404, "Customer email address not found");
+    if (!user?.email || !String(user.email).trim()) {
+      throw createError(
+        404,
+        "Customer email address not found"
+      );
     }
 
     if (!asset) {
-      throw createError(404, "Asset not found");
+      throw createError(
+        404,
+        "Asset not found"
+      );
     }
 
     // ==========================================
-    // 5. IDENTIFY FIRST SEND OR RESEND
+    // 6. IDENTIFY FIRST SEND OR RESEND
     // ==========================================
 
     const isResend = Boolean(order.bankDetailsSentAt);
 
-    const previousSentAt = order.bankDetailsSentAt || null;
+    const previousSentAt =
+      order.bankDetailsSentAt || null;
 
     // ==========================================
-    // 6. SEND BANK DETAILS EMAIL
+    // 7. SEND BANK DETAILS AND UPI QR EMAIL
     // ==========================================
 
-    await sendManualBankDetailsEmail({
+    emailSendAttempted = true;
+
+    const emailSent = await sendManualBankDetailsEmail({
       email: user.email,
 
       customerName: user.name || "Customer",
@@ -1176,13 +1336,28 @@ export const sendManualBankDetails = async (req, res) => {
       totalAmount: order.totalAmount,
 
       expiresAt: order.expiresAt,
+
+      // Bank and UPI configuration
+      bankDetails,
+
+      // Downloaded QR image
+      qrAttachment,
     });
 
-    // Email provider accepted the request.
+    // sendEmail() returns true or false.
+    // Do not mark an unsuccessful send as successful.
+
+    if (emailSent !== true) {
+      throw createError(
+        502,
+        "Unable to confirm that bank details email was sent"
+      );
+    }
+
     emailAccepted = true;
 
     // ==========================================
-    // 7. UPDATE EMAIL STATUS
+    // 8. UPDATE EMAIL STATUS
     // ==========================================
 
     const sentAt = new Date();
@@ -1194,10 +1369,13 @@ export const sendManualBankDetails = async (req, res) => {
         paymentGateway: "MANUAL",
 
         status: {
-          $in: ["PENDING_PAYMENT", "PENDING_VERIFICATION"],
+          $in: [
+            "PENDING_PAYMENT",
+            "PENDING_VERIFICATION",
+          ],
         },
 
-        // Only release our own lock.
+        // Release only our own lock.
         bankDetailsSendingAt: claimTime,
       },
       {
@@ -1212,28 +1390,28 @@ export const sendManualBankDetails = async (req, res) => {
       },
       {
         new: true,
-      },
+      }
     );
 
     if (!updated) {
       throw createError(
         409,
-        "Email was accepted but order update failed. Admin reconciliation required.",
+        "Email was accepted but order update failed. Admin reconciliation required."
       );
     }
 
     claimed = false;
 
     // ==========================================
-    // 8. SUCCESS RESPONSE
+    // 9. SUCCESS RESPONSE
     // ==========================================
 
     return res.status(200).json({
       success: true,
 
       message: isResend
-        ? "Bank details email resent successfully"
-        : "Bank details emailed successfully",
+        ? "Bank details and UPI QR code email resent successfully"
+        : "Bank details and UPI QR code emailed successfully",
 
       data: {
         orderId: updated._id,
@@ -1265,359 +1443,60 @@ export const sendManualBankDetails = async (req, res) => {
     });
   } catch (error) {
     // ==========================================
-    // 9. ERROR HANDLING
+    // 10. ERROR HANDLING
     // ==========================================
 
     if (claimed) {
-      // Keep the send lock if delivery is uncertain.
-      // SMTP may accept an email even if the request
-      // subsequently fails. Reconcile before unlocking.
+      if (!emailSendAttempted) {
+        // No email send was attempted.
+        // It is safe to release our own lock.
 
-      console.error("MANUAL BANK EMAIL RECONCILIATION REQUIRED:", {
-        orderId,
-        emailAccepted,
-        error: error.message,
-      });
+        try {
+          await Order.updateOne(
+            {
+              _id: orderId,
+
+              paymentGateway: "MANUAL",
+
+              bankDetailsSendingAt: claimTime,
+            },
+            {
+              $unset: {
+                bankDetailsSendingAt: "",
+              },
+            }
+          );
+        } catch (unlockError) {
+          console.error(
+            "MANUAL BANK EMAIL LOCK RELEASE ERROR:",
+            {
+              orderId,
+              error: unlockError.message,
+            }
+          );
+        }
+      } else {
+        // Email delivery may be uncertain.
+        // Keep the lock for admin reconciliation.
+
+        console.error(
+          "MANUAL BANK EMAIL RECONCILIATION REQUIRED:",
+          {
+            orderId,
+            emailAccepted,
+            error: error.message,
+          }
+        );
+      }
     }
 
-    return handleError(res, error, "SEND MANUAL BANK DETAILS");
+    return handleError(
+      res,
+      error,
+      "SEND MANUAL BANK DETAILS"
+    );
   }
 };
-
-// 3. CUSTOMER SUBMITS PAYMENT PROOF
-
-// export const submitManualProof = async (req, res) => {
-//   const userId = getUserId(req);
-//   const { orderId } = req.params;
-
-//   const { transactionId, paymentMethod, amountPaid, paymentDate } =
-//     req.body || {};
-
-//   const utr = normalizeUTR(transactionId);
-
-//   const skipBankEmailCheck =
-//     process.env.NODE_ENV === "development" &&
-//     process.env.MANUAL_PAYMENT_SKIP_BANK_EMAIL_CHECK === "true";
-
-//   if (!isId(userId) || !isId(orderId)) {
-//     return res.status(400).json({
-//       success: false,
-//       message: "Invalid user or order ID",
-//     });
-//   }
-
-//   if (
-//     !/^[A-Z0-9-]{6,80}$/.test(utr) ||
-//     !PAYMENT_METHODS.includes(paymentMethod) ||
-//     !Number.isFinite(toPaise(amountPaid)) ||
-//     !validDate(paymentDate) ||
-//     !Array.isArray(req.files) ||
-//     req.files.length < 1 ||
-//     req.files.length > 3
-//   ) {
-//     return res.status(400).json({
-//       success: false,
-//       message:
-//         "Valid UTR, payment method, amount, date and 1–3 screenshots required",
-//     });
-//   }
-
-//   const uploadedFiles = [];
-//   let oldScreenshots = [];
-
-//   let committed = false;
-//   let session = null;
-
-//   let manualPaymentId = null;
-//   let isUpdated = false;
-
-//   try {
-//     const order = await Order.findOne({
-//       _id: orderId,
-//       userId,
-//       paymentGateway: "MANUAL",
-//     }).lean();
-
-//     if (!order) {
-//       throw createError(404, "Manual order not found");
-//     }
-
-//     const allowedOrderStatuses = ["PENDING_PAYMENT", "PENDING_VERIFICATION"];
-
-//     if (!allowedOrderStatuses.includes(order.status)) {
-//       throw createError(409, "This order no longer accepts payment proof");
-//     }
-
-//     if (!order.expiresAt || new Date(order.expiresAt).getTime() <= Date.now()) {
-//       throw createError(409, "Manual payment order has expired");
-//     }
-
-//     if (!skipBankEmailCheck && !order.bankDetailsSentAt) {
-//       throw createError(409, "Bank details have not been sent for this order");
-//     }
-
-//     if (toPaise(amountPaid) !== toPaise(order.totalAmount)) {
-//       throw createError(409, "Payment amount does not match order amount");
-//     }
-
-//     const currentManual = await ManualPayment.findOne({
-//       orderId,
-//     }).lean();
-
-//     if (
-//       currentManual &&
-//       !["PENDING_VERIFICATION", "REVIEW_REQUIRED"].includes(
-//         currentManual.status,
-//       )
-//     ) {
-//       throw createError(
-//         409,
-//         "Payment has already been finalized and cannot be modified",
-//       );
-//     }
-
-//     if (currentManual && order.status !== "PENDING_VERIFICATION") {
-//       throw createError(
-//         409,
-//         "Existing payment and order status are inconsistent",
-//       );
-//     }
-
-//     if (!currentManual && order.status !== "PENDING_PAYMENT") {
-//       throw createError(
-//         409,
-//         "Payment proof is missing for an order awaiting verification",
-//       );
-//     }
-
-//     const duplicateUTR = await ManualPayment.findOne({
-//       normalizedTransactionId: utr,
-//       orderId: { $ne: order._id },
-//     }).lean();
-
-//     if (duplicateUTR) {
-//       throw createError(
-//         409,
-//         "This transaction reference is already associated with another order",
-//       );
-//     }
-
-//     for (const file of req.files) {
-//       const uploaded = await uploadManualPaymentScreenshot(file, orderId);
-
-//       uploadedFiles.push(uploaded);
-//     }
-
-//     session = await mongoose.startSession();
-
-//     await session.withTransaction(async () => {
-//       const now = new Date();
-
-//       const currentOrder = await Order.findOne({
-//         _id: orderId,
-//         userId,
-//         paymentGateway: "MANUAL",
-//       }).session(session);
-
-//       if (!currentOrder) {
-//         throw createError(404, "Manual order not found");
-//       }
-
-//       if (!allowedOrderStatuses.includes(currentOrder.status)) {
-//         throw createError(409, "Order no longer accepts payment proof");
-//       }
-
-//       if (!currentOrder.expiresAt || new Date(currentOrder.expiresAt) <= now) {
-//         throw createError(409, "Manual order has expired");
-//       }
-
-//       if (!skipBankEmailCheck && !currentOrder.bankDetailsSentAt) {
-//         throw createError(409, "Bank details not sent");
-//       }
-
-//       const duplicate = await ManualPayment.findOne({
-//         normalizedTransactionId: utr,
-//         orderId: { $ne: currentOrder._id },
-//       }).session(session);
-
-//       if (duplicate) {
-//         throw createError(
-//           409,
-//           "Transaction reference already used for another order",
-//         );
-//       }
-
-//       const existing = await ManualPayment.findOne({
-//         orderId: currentOrder._id,
-//       }).session(session);
-
-//       const screenshots = uploadedFiles.map((file) => ({
-//         url: file.url,
-//         fileId: file.fileId,
-//         uploadedAt: now,
-//       }));
-
-//       if (existing) {
-//         if (currentOrder.status !== "PENDING_VERIFICATION") {
-//           throw createError(409, "Order and payment status mismatch");
-//         }
-
-//         if (
-//           !["PENDING_VERIFICATION", "REVIEW_REQUIRED"].includes(existing.status)
-//         ) {
-//           throw createError(
-//             409,
-//             "Payment has been finalized and cannot be updated",
-//           );
-//         }
-
-//         if (
-//           !sameId(existing.userId, userId) ||
-//           !sameId(existing.assetId, currentOrder.assetId)
-//         ) {
-//           throw createError(409, "Manual payment ownership mismatch");
-//         }
-
-//         oldScreenshots = (existing.paymentScreenshots || []).map((file) => ({
-//           fileId: file.fileId,
-//         }));
-
-//         existing.transactionId = utr;
-//         existing.normalizedTransactionId = utr;
-
-//         existing.paymentMethod = paymentMethod;
-//         existing.amountPaid = Number(amountPaid);
-//         existing.paymentDate = new Date(paymentDate);
-
-//         existing.paymentScreenshots = screenshots;
-
-//         existing.status = "PENDING_VERIFICATION";
-//         existing.adminRemark = null;
-
-//         existing.bankCreditVerified = false;
-
-//         existing.verifiedBy = null;
-//         existing.verifiedAt = null;
-
-//         existing.bankCreditReference = null;
-//         existing.bankCreditAmount = null;
-//         existing.bankCreditDate = null;
-
-//         existing.rejectionReason = null;
-//         existing.rejectedAt = null;
-
-//         existing.submittedAt = now;
-
-//         await existing.save({ session });
-
-//         manualPaymentId = existing._id;
-//         isUpdated = true;
-//       } else {
-//         if (currentOrder.status !== "PENDING_PAYMENT") {
-//           throw createError(409, "Order already awaiting verification");
-//         }
-
-//         const [manual] = await ManualPayment.create(
-//           [
-//             {
-//               userId,
-//               orderId: currentOrder._id,
-//               assetId: currentOrder.assetId,
-
-//               fractions: currentOrder.fractions,
-
-//               amountPerFraction: currentOrder.amountPerFraction,
-
-//               totalAmount: currentOrder.totalAmount,
-
-//               amountPaid: Number(amountPaid),
-
-//               paymentMethod,
-
-//               transactionId: utr,
-//               normalizedTransactionId: utr,
-
-//               paymentDate: new Date(paymentDate),
-
-//               paymentScreenshots: screenshots,
-
-//               status: "PENDING_VERIFICATION",
-
-//               submittedAt: now,
-
-//               expiresAt: currentOrder.expiresAt,
-//             },
-//           ],
-//           { session },
-//         );
-
-//         manualPaymentId = manual._id;
-
-//         currentOrder.status = "PENDING_VERIFICATION";
-
-//         await currentOrder.save({ session });
-
-//         isUpdated = false;
-//       }
-//     });
-
-//     committed = true;
-
-//     if (isUpdated && oldScreenshots.length > 0) {
-//       const cleanup = await Promise.allSettled(
-//         oldScreenshots
-//           .filter((file) => file.fileId)
-//           .map((file) => deleteManualPaymentScreenshot(file.fileId)),
-//       );
-
-//       for (const result of cleanup) {
-//         if (result.status === "rejected") {
-//           console.error("OLD MANUAL SCREENSHOT CLEANUP FAILED:", result.reason);
-//         }
-//       }
-//     }
-
-//     await sendEmailSafely(sendManualPaymentSubmittedEmail, orderId);
-
-//     return res.status(isUpdated ? 200 : 201).json({
-//       success: true,
-
-//       message: isUpdated
-//         ? "Manual payment proof updated successfully"
-//         : "Manual payment proof submitted successfully",
-
-//       data: {
-//         manualPaymentId,
-//         orderId,
-
-//         transactionId: utr,
-//         paymentMethod,
-//         amountPaid: Number(amountPaid),
-//         paymentDate: new Date(paymentDate),
-
-//         screenshotCount: uploadedFiles.length,
-
-//         status: "PENDING_VERIFICATION",
-
-//         isUpdated,
-//       },
-
-//       note: "Payment will be verified by the Bunndle admin team.",
-//     });
-//   } catch (error) {
-//     return handleError(res, error, "SUBMIT MANUAL PROOF");
-//   } finally {
-//     if (session) {
-//       await session.endSession();
-//     }
-
-//     if (!committed) {
-//       await Promise.allSettled(
-//         uploadedFiles.map((file) => deleteManualPaymentScreenshot(file.fileId)),
-//       );
-//     }
-//   }
-// };
 
 export const submitManualProof = async (req, res) => {
   const userId = getUserId(req);
