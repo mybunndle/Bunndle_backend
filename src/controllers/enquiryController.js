@@ -77,65 +77,117 @@ export const getMyEnquiredAssets = async (req, res) => {
   }
 };
 
+// export const getAllEnquiries = async (req, res) => {
+//   try {
+//     const assets = await Asset.find()
+
+//       .populate("userId", "name email phone")
+//       .sort({
+//         createdAt: -1,
+//       });
+
+//     const assetsWithEnquiries = await Promise.all(
+//       assets.map(async (asset) => {
+//         // get enquiries
+//         const enquiries = await AssetEnquiry.find({
+//           assetId: asset._id,
+//         })
+
+//           // enquiry user
+//           .populate("userId", "name email phone");
+
+//         return {
+//           assetId: asset._id,
+
+//           model: asset.model,
+
+//           brand: asset.brand,
+
+//           category: asset.category,
+
+//           purchaseYear: asset.purchaseYear,
+
+//           files: asset.files,
+
+//           assetOwner: asset.userId,
+
+//           totalEnquiries: enquiries.length,
+
+//           enquiries: enquiries.map((item) => ({
+//             enquiryId: item._id,
+
+//             user: item.userId,
+
+//             remarks: item.adminRemarks,
+             
+
+//             createdAt: item.createdAt,
+//           })),
+//         };
+//       }),
+//     );
+
+//     // =========================
+//     // RESPONSE
+//     // =========================
+
+//     return res.status(200).json({
+//       success: true,
+
+//       totalAssets: assetsWithEnquiries.length,
+
+//       data: assetsWithEnquiries,
+//     });
+//   } catch (error) {
+//     console.log(error);
+
+//     return res.status(500).json({
+//       success: false,
+
+//       message: error.message,
+//     });
+//   }
+// };
+
+
 export const getAllEnquiries = async (req, res) => {
   try {
     const assets = await Asset.find()
-
       .populate("userId", "name email phone")
-      .sort({
-        createdAt: -1,
-      });
+      .sort({ createdAt: -1 });
 
     const assetsWithEnquiries = await Promise.all(
       assets.map(async (asset) => {
-        // get enquiries
         const enquiries = await AssetEnquiry.find({
           assetId: asset._id,
         })
-
-          // enquiry user
-          .populate("userId", "name email phone");
+          .populate("userId", "name email phone")
+          .sort({ createdAt: -1 });
 
         return {
           assetId: asset._id,
-
           model: asset.model,
-
           brand: asset.brand,
-
           category: asset.category,
-
           purchaseYear: asset.purchaseYear,
-
           files: asset.files,
-
           assetOwner: asset.userId,
-
+          createdAt: asset.createdAt,
           totalEnquiries: enquiries.length,
 
           enquiries: enquiries.map((item) => ({
             enquiryId: item._id,
-
             user: item.userId,
-
             remarks: item.adminRemarks,
-             
-
             createdAt: item.createdAt,
           })),
         };
       }),
     );
 
-    // =========================
-    // RESPONSE
-    // =========================
-
     return res.status(200).json({
       success: true,
-
       totalAssets: assetsWithEnquiries.length,
-
       data: assetsWithEnquiries,
     });
   } catch (error) {
@@ -143,7 +195,6 @@ export const getAllEnquiries = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-
       message: error.message,
     });
   }
